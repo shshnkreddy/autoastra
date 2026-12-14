@@ -12,6 +12,7 @@ from pathlib import Path
 import threading
 import time
 
+from ..task import BuildTask
 from .evaluation import EvaluationJob
 from .protocol import Server
 
@@ -59,15 +60,16 @@ class Runtime:
         self.attempts = {}
         self.evaluations = []
         self.tokens_used = None
+        fitness_fn = getattr(task, 'fitness_fn', None)
         try:
-            source = inspect.getsourcefile(task.fitness_fn)
+            source = inspect.getsourcefile(fitness_fn)
         except TypeError:
             source = None
         self.append('run_started', {
             'task_spec': task.task_spec, 'image': task.image, 'image_id': image_id,
             'sandbox_config': asdict(config), 'run_config': self.run_config,
-            'fitness_module': getattr(task.fitness_fn, '__module__', None),
-            'fitness_function': getattr(task.fitness_fn, '__qualname__', None),
+            'fitness_module': getattr(fitness_fn, '__module__', None),
+            'fitness_function': getattr(fitness_fn, '__qualname__', None),
             'fitness_module_sha256': hashlib.sha256(Path(source).read_bytes()).hexdigest() if source else None,
         })
         self.server = Server(self.directory / 'ipc/agent.sock', self.dispatch)
@@ -148,6 +150,8 @@ class Runtime:
 
     def dispatch(self, payload):
         command = payload.get('command')
+        if isinstance(self.task, BuildTask) and command != 'lifetime':
+            raise ValueError('Only lifetime is available during a build')
         if command == 'fitness-eval':
             return self.evaluate(payload)
         with self.lock:
@@ -207,6 +211,8 @@ class Runtime:
             raise ValueError('Unknown ledger action')
 
     def evaluate(self, payload):
+        if isinstance(self.task, BuildTask):
+            raise ValueError('Build tasks have no evaluator')
         if not self.evaluation_lock.acquire(blocking=False):
             raise RuntimeError('An evaluation is already running')
         result = None

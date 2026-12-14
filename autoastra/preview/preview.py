@@ -7,11 +7,11 @@ import json
 from pathlib import Path
 import re
 
-from ..task import Task
+from ..task import BuildTask, Task
 from ..task.layout import create_layout
 
 
-def create_preview(task: Task, destination: str | Path, *, run_config: Mapping | None = None) -> Path:
+def create_preview(task: Task | BuildTask, destination: str | Path, *, run_config: Mapping | None = None) -> Path:
     """Render a new task directory without starting a sandbox or evaluator."""
     return create_layout(task, destination, run_config=run_config)
 

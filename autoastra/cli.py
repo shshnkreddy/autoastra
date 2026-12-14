@@ -9,9 +9,10 @@ import sys
 # Load only the implementation used by the selected command.
 COMMANDS = {
     "preview": ("autoastra.preview.preview", "Render the task files and instructions"),
+    "build": ("autoastra.autoresearch.__main__", "Implement a BuildTask for external evaluation"),
     "run": ("autoastra.autoresearch.__main__", "Start a supervised autoresearch run"),
     "sandbox": ("autoastra.sandbox.sandbox", "Run a command in a task sandbox"),
-    "result": ("autoastra.wrappers.basic", "Summarize a run and plot its fitness history"),
+    "result": ("autoastra.wrappers.basic", "Show build artifacts or summarize a scored run"),
 }
 
 
@@ -23,8 +24,10 @@ def main(argv=None):
         subcommands.add_parser(name, help=description)
     args = parser.parse_args(argv[:1])
     handler = import_module(COMMANDS[args.command][0]).main
-    if args.command in ("preview", "run", "sandbox"):
+    if args.command in ("preview", "run", "build", "sandbox"):
         # An installed console script starts in the venv's bin directory.
         # Let authors supply a module from their current project as well.
         sys.path.append(str(Path.cwd()))
+    if args.command == 'build':
+        return handler(argv[1:], builder=True)
     return handler(argv[1:])

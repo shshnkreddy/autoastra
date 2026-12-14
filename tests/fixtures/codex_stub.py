@@ -51,7 +51,11 @@ for line in sys.stdin:
                 'threadId': 'thread-test', 'tokenUsage': {'total': {'totalTokens': tokens}}}})
         if mode == 'tokens':
             time.sleep(120)
-        if mode.startswith('cat_dog'):
+        if mode == 'build':
+            assert 'fitness-eval' not in message['params']['input'][0]['text']
+            assert Path('../context/prompt.md').is_file()
+            Path('train.py').write_text('warmup = 128\n')
+        elif mode.startswith('cat_dog'):
             source = Path('final_solution.py').read_text()
             flip = int(mode == 'cat_dog_reverse')
             source = source.replace('jnp.argmax(obs.legal_actions).astype(jnp.int32)',

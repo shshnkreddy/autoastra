@@ -13,7 +13,7 @@ import subprocess
 import uuid
 
 from ..task.layout import create_layout
-from ..task import Task
+from ..task import BuildTask, Task
 
 
 @dataclass(frozen=True)
@@ -204,7 +204,7 @@ class Sandbox:
         self.close()
 
 
-def create_sandbox(task: Task, destination: str | Path, *,
+def create_sandbox(task: Task | BuildTask, destination: str | Path, *,
                    config: SandboxConfig | None = None, run_config=None,
                    codex_home: Path | None = None, codex_binary: Path | None = None,
                    claude_binary: Path | None = None, opencode_binary: Path | None = None) -> Sandbox:
@@ -220,8 +220,8 @@ def create_sandbox(task: Task, destination: str | Path, *,
     config = SandboxConfig() if config is None else config
     if not isinstance(config, SandboxConfig):
         raise TypeError("config must be a SandboxConfig")
-    if not isinstance(task, Task):
-        raise TypeError("task must be a Task")
+    if not isinstance(task, (Task, BuildTask)):
+        raise TypeError("task must be a Task or BuildTask")
     run_config = validate_run_config(task.resolve_run_config(run_config))
     agent_mounts = []
     mounts = [

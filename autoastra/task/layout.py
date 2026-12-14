@@ -6,7 +6,7 @@ from pathlib import Path
 import shutil
 import textwrap
 
-from .definition import Task
+from .definition import BuildTask, Task
 
 
 SPEC_FIELDS = {
@@ -255,13 +255,20 @@ def _command(name, description):
     return (Path(__file__).resolve().parents[1] / 'sandbox' / 'commands.py').read_text(encoding='utf-8')
 
 
-def create_layout(task: Task, destination: str | Path, *, run_config: Mapping | None = None) -> Path:
-    """Create a new task workspace directory and return its absolute path.
+BUILD_INSTRUCTIONS = """# Implementation task
 
-    The destination must not exist. Explicit run settings override task defaults;
-    the resolved JSON configuration is recorded in context. No task code runs
-    during rendering.
-    """
+Read /task/context/prompt.md and /task/context/task_spec.md. Implement the
+specified change in /task/workspace/{filename}. The original source is
+available in /task/context/starter.txt. Only the requested file is exported.
+
+Follow the proposal. Leave experiments, training and scoring to the reviewer.
+Do not start other agents. Use lifetime to check the remaining budget.
+When finished, explain the changes, any deviations and remaining uncertainties.
+If blocked, explain why and leave the starter unchanged.
+"""
+
+
+def _research_files(task, instructions, config):
     if not isinstance(task, Task) or not isinstance(task.task_spec, dict):
         raise TypeError("Provide a Task with a dictionary task_spec")
     if not callable(task.fitness_fn):
@@ -274,19 +281,9 @@ def create_layout(task: Task, destination: str | Path, *, run_config: Mapping | 
             raise ValueError(f"{field} must be a nonempty string when supplied")
     if task.task_spec["direction"] not in {"minimize", "maximize"}:
         raise ValueError("direction must be minimize or maximize")
-    if run_config is not None and not isinstance(run_config, Mapping):
-        raise TypeError("run_config must be a JSON-compatible mapping")
-
-    # Snapshot caller-owned data before rendering or writing any output.
     spec = json.loads(_json(task.task_spec))
-    resolved = task.resolve_run_config(run_config)
-    config = json.loads(_json(resolved)) if resolved or run_config is not None else None
-    provider = (config or {}).get("provider", "codex")
-    if provider not in ("codex", "openrouter", "anthropic", "opencode"):
-        raise ValueError("Unknown model provider")
-    instructions = "task/CLAUDE.md" if provider == "anthropic" else "task/AGENTS.md"
     score_scope = spec.get("development_proxy", "")
-    files = {
+    return {
         instructions: _agents_markdown(spec, (config or {}).get('selection', 'best-fitness')),
         "task/context/task_spec.md": _task_markdown(spec),
         "task/context/fitness_api.md": FITNESS_API.format(score_scope=score_scope + "\n\n" if score_scope else ""),
@@ -295,6 +292,40 @@ def create_layout(task: Task, destination: str | Path, *, run_config: Mapping | 
         "task/workspace/final_solution.py": task.starter or '"""Implement the solution interface described in ../context/task_spec.md."""\n',
         "task/workspace/scratch.py": '"""Optional informal tests. Record observations as exploratory."""\n',
     }
+
+
+def _build_files(task, instructions):
+    return {
+        instructions: BUILD_INSTRUCTIONS.format(filename=task.filename),
+        "task/context/prompt.md": task.prompt,
+        "task/context/task_spec.md": task.specification,
+        "task/context/starter.txt": task.starter,
+        "task/ledger/ledger.jsonl": "",
+        f"task/workspace/{task.filename}": task.starter,
+    }
+
+
+def create_layout(task: Task | BuildTask, destination: str | Path, *, run_config: Mapping | None = None) -> Path:
+    """Create a new task workspace directory and return its absolute path.
+
+    The destination must not exist. Explicit run settings override task defaults;
+    the resolved JSON configuration is recorded in context. No task code runs
+    during rendering.
+    """
+    if not isinstance(task, (Task, BuildTask)):
+        raise TypeError("Provide a Task or BuildTask")
+    if run_config is not None and not isinstance(run_config, Mapping):
+        raise TypeError("run_config must be a JSON-compatible mapping")
+
+    # Snapshot caller-owned data before rendering or writing any output.
+    resolved = task.resolve_run_config(run_config)
+    config = json.loads(_json(resolved)) if resolved or run_config is not None else None
+    provider = (config or {}).get("provider", "codex")
+    if provider not in ("codex", "openrouter", "anthropic", "opencode"):
+        raise ValueError("Unknown model provider")
+    instructions = "task/CLAUDE.md" if provider == "anthropic" else "task/AGENTS.md"
+    builder = isinstance(task, BuildTask)
+    files = _build_files(task, instructions) if builder else _research_files(task, instructions, config)
     for relative, content in task.context_files.items():
         path = Path(relative)
         key = f'task/context/{path}'
@@ -304,7 +335,8 @@ def create_layout(task: Task, destination: str | Path, *, run_config: Mapping | 
     if config is not None:
         files["task/context/run_config.json"] = _json(config)
     for name, description in COMMANDS.items():
-        files[f"task/bin/{name}"] = _command(name, description)
+        if not builder or name == "lifetime":
+            files[f"task/bin/{name}"] = _command(name, description)
 
     destination = Path(destination).absolute()
     destination.mkdir(parents=True, exist_ok=False)

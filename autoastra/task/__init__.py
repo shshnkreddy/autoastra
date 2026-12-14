@@ -1,5 +1,5 @@
 """Public task definition API."""
 
-from .definition import FitnessFunction, Task
+from .definition import BuildTask, FitnessFunction, Task
 
-__all__ = ['FitnessFunction', 'Task']
+__all__ = ['BuildTask', 'FitnessFunction', 'Task']

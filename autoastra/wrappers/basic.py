@@ -11,6 +11,14 @@ def print_result(sandbox_directory: str | Path) -> None:
     """Print saved source and fitness, then save the official fitness plot."""
     directory = Path(sandbox_directory)
     result = json.loads((directory / 'result.json').read_text(encoding='utf-8'))
+    if result.get('mode') == 'build':
+        print(f"Build: {result['status']}")
+        if result.get('solution'):
+            print(f"Implementation: {result['solution']}")
+            print(f"Diff: {result['diff']}")
+        else:
+            print(result.get('error') or result['stop_reason'])
+        return
     source = (directory / 'task/workspace/final_solution.py').read_text(encoding='utf-8')
     best = result.get('selected', result.get('best'))
     score = best['fitness'] if best is not None else 'unavailable (no successful evaluation)'

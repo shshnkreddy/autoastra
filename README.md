@@ -7,6 +7,7 @@
   <a href="#set-up-with-an-agent">Agent setup</a> ·
   <a href="#run-the-demo">Quickstart</a> ·
   <a href="#setup-your-own-task">Custom tasks</a> ·
+  <a href="#builder-only-mode">Builder-only mode</a> ·
   <a href="tasks/continuous_mountain_car/">Example task</a>
 </p>
 
@@ -239,6 +240,72 @@ Then start the run:
 ```sh
 autoastra run my_task:task --output runs/my-task
 ```
+
+## Builder-only mode
+
+Use `BuildTask` when you already have a proposal and will evaluate the implementation elsewhere.
+Install this fork with `python -m pip install -e .` from its checkout. Preview works without Docker.
+For a build, configure the same Linux Docker host and coding agent as for `autoastra run`.
+The default model gateway and `lifetime` need host Unix sockets mounted into the container.
+Docker Desktop on macOS can reject these connections even when a test agent can edit files.
+
+For example, save this as `proposal.py` next to your original `train.py`.
+
+```python
+from pathlib import Path
+from autoastra import BuildTask
+
+task = BuildTask(
+    prompt="Shorten the learning rate warmup.",
+    specification="Use 128 warmup steps. Preserve the decay schedule and all other settings.",
+    starter=Path(__file__).with_name("train.py").read_text(encoding="utf-8"),
+    filename="train.py",
+    image="python:3.12-slim",
+)
+```
+
+The agent receives the prompt, specification and original source as read-only context,
+plus a writable copy of the source. Supply additional text files through `context_files`.
+The agent can run shell commands in the development container. It is instructed to leave
+training and scoring to the reviewer. The only AutoAstra tool it gets is `lifetime`.
+There is no fitness function, candidate selection, job submission or automatic evaluation.
+
+```sh
+autoastra preview proposal:task --output previews/proposal
+autoastra build proposal:task --output runs/proposal --time-seconds 600
+autoastra result runs/proposal
+```
+
+To call the builder directly from another project, pass a fresh destination for each run.
+
+```python
+from autoastra.autoresearch import RunnerConfig, build
+from autoastra.sandbox import SandboxConfig
+from proposal import task
+
+result = build(
+    task,
+    destination="runs/implementation",
+    config=RunnerConfig(),
+    sandbox_config=SandboxConfig(cpus=4, memory_mb=8192, gpus=0),
+    run_config={"time_seconds": 600, "max_tokens": 50000},
+)
+if result["status"] == "completed":
+    print(result["solution"], result["diff"])
+else:
+    print(result["stop_reason"], result["error"])
+```
+
+The default time limit is 600 seconds. An optional token limit uses reported usage.
+After the container stops, the builder exports only the declared file to `output/train.py`
+and writes `changes.diff`. The file must be changed, nonempty UTF-8 text up to 1 MiB.
+Links are rejected. Python files are checked for syntax without executing them on the host.
+Review the diff before running any exported code. A completed build says nothing about
+correctness or performance.
+
+Inspect `result.json` and `task/ledger/ledger.md` for the outcome. A failed, interrupted
+or budget-stopped session leaves its workspace available for inspection with no solution
+path in the result.
 
 ## Citation
 

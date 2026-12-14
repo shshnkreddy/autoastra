@@ -12,6 +12,7 @@ import time
 
 from . import claude, opencode
 from .config import RunnerConfig
+from ..task import BuildTask
 from ..sandbox import SandboxConfig, create_sandbox
 from ..sandbox.runtime import validate_run_config
 
@@ -25,6 +26,12 @@ Do not start other agents. When no evaluations remain, record your conclusion
 promptly and finish. Follow the final selection instructions in /task/{instructions}
 and explain the result and its limitations. Do not ask for interactive approval.
 '''
+
+
+BUILD_INSTRUCTION = """Read /task/{instructions} and implement the single requested change.
+Use the prompt and specification in /task/context. Leave the finished file in
+/task/workspace. Do not run experiments or ask for interactive approval.
+"""
 
 
 def _agent_paths(config):
@@ -50,11 +57,11 @@ def _agent_paths(config):
     return binary, home
 
 
-def _command(sandbox, config, binary):
+def _command(sandbox, config, binary, instruction=INSTRUCTION):
     if config.agent == 'claude':
-        return claude.command(sandbox.container_id, config.model, binary, INSTRUCTION.format(instructions='CLAUDE.md'))
+        return claude.command(sandbox.container_id, config.model, binary, instruction.format(instructions='CLAUDE.md'))
     if config.agent == 'opencode':
-        return opencode.command(sandbox.container_id, config.model, binary, INSTRUCTION.format(instructions='AGENTS.md'))
+        return opencode.command(sandbox.container_id, config.model, binary, instruction.format(instructions='AGENTS.md'))
     command = ['docker', 'exec', '-i', '--env', 'CODEX_HOME=/opt/autoastra/codex-home']
     if config.provider == 'openrouter':
         # Docker inherits the value from its environment; the key is never in argv.
@@ -79,7 +86,7 @@ def _send(process, message):
     process.stdin.flush()
 
 
-def _session(process, sandbox, config, events, cancel_event=None):
+def _session(process, sandbox, config, events, cancel_event=None, instruction=INSTRUCTION):
     """Stream agent events without blocking supervision on an idle pipe."""
     runtime = sandbox.runtime
     thread_id = turn_id = None
@@ -113,7 +120,7 @@ def _session(process, sandbox, config, events, cancel_event=None):
                 reason = 'token_budget'
             elif startup_deadline is not None and now >= startup_deadline:
                 reason, error = 'failed', f'{config.agent} did not start a turn before the startup timeout'
-            elif budget['evaluations_remaining'] == 0 and not evaluating:
+            elif not isinstance(runtime.task, BuildTask) and budget['evaluations_remaining'] == 0 and not evaluating:
                 if conclusion_deadline is None:
                     conclusion_deadline = now + config.conclusion_seconds
                 if now >= conclusion_deadline:
@@ -171,7 +178,7 @@ def _session(process, sandbox, config, events, cancel_event=None):
                         runtime.append('codex_session_started', {'thread_id': thread_id,
                             'model': message['result'].get('model', config.model), 'provider': config.provider})
                     _send(process, {'id': 3, 'method': 'turn/start', 'params': {
-                        'threadId': thread_id, 'input': [{'type': 'text', 'text': INSTRUCTION.format(instructions='AGENTS.md')}],
+                        'threadId': thread_id, 'input': [{'type': 'text', 'text': instruction.format(instructions='AGENTS.md')}],
                         'approvalPolicy': 'never',
                         'sandboxPolicy': {'type': 'externalSandbox', 'networkAccess': 'enabled'},
                     }})
@@ -189,7 +196,13 @@ def _session(process, sandbox, config, events, cancel_event=None):
                 elif method == 'turn/completed' and params.get('threadId') == thread_id:
                     reason = params['turn']['status']
                     error = params['turn'].get('error')
-            # Process every usage event already in this chunk before stopping.
+            # The last usage report and completion can arrive in the same chunk.
+            if reason == 'completed' and isinstance(runtime.task, BuildTask):
+                budget = runtime.lifetime()
+                if budget['remaining_seconds'] == 0:
+                    reason = 'time_budget'
+                elif budget['tokens_remaining'] == 0:
+                    reason = 'token_budget'
     if reason in ('time_budget', 'token_budget', 'evaluation_budget', 'interrupted') and turn_id:
         try:
             _send(process, {'id': 4, 'method': 'turn/interrupt',
@@ -199,20 +212,18 @@ def _session(process, sandbox, config, events, cancel_event=None):
     return reason, error, thread_id
 
 
-def run(task, destination, *, config=None, sandbox_config=None, run_config=None, cancel_event=None):
-    """Run one session and retain the sandbox directory in its finished state.
-
-    Task defaults override the fallback of ten minutes and twenty evaluations.
-    Explicit run settings override task defaults. Null token/evaluation budgets
-    mean no limit. Token limits act on reported
-    cumulative usage, so an in-flight model request can exceed the limit.
-    Run this on the Docker execution host, never through a remote Docker socket.
-    """
+def _run_agent(task, destination, config, sandbox_config, run_config, cancel_event):
+    """Run one provider session and close the sandbox before host-side selection."""
     config = RunnerConfig() if config is None else config
     if not isinstance(config, RunnerConfig):
         raise TypeError('config must be a RunnerConfig')
-    limits = validate_run_config({'time_seconds': 600, 'max_evaluations': 20,
-                                  **task.resolve_run_config(run_config)})
+    if isinstance(task, BuildTask):
+        limits = validate_run_config(task.resolve_run_config(run_config))
+        instruction = BUILD_INSTRUCTION
+    else:
+        limits = validate_run_config({'time_seconds': 600, 'max_evaluations': 20,
+                                      **task.resolve_run_config(run_config)})
+        instruction = INSTRUCTION
     if limits.get('provider', config.provider) != config.provider:
         raise ValueError('The run configuration and RunnerConfig must use the same provider')
     limits['provider'] = config.provider
@@ -231,16 +242,16 @@ def run(task, destination, *, config=None, sandbox_config=None, run_config=None,
     try:
         with (sandbox.directory / f'{config.agent}.events.jsonl').open('wb') as events, \
              (sandbox.directory / f'{config.agent}.stderr.log').open('wb') as stderr:
-            process = subprocess.Popen(_command(sandbox, config, binary),
+            process = subprocess.Popen(_command(sandbox, config, binary, instruction),
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr)
-            reason, error, thread_id = _session(process, sandbox, config, events, cancel_event)
+            reason, error, thread_id = _session(process, sandbox, config, events, cancel_event, instruction)
     except KeyboardInterrupt:
         reason = 'interrupted'
     except Exception as exc:
         error = type(exc).__name__ + ': ' + str(exc)
     finally:
         # Removing the container also stops shell children and any active evaluator.
-        # Do this before touching final_solution.py on the host.
+        # Do this before reading agent output on the host.
         try:
             sandbox.close()
         finally:
@@ -252,10 +263,34 @@ def run(task, destination, *, config=None, sandbox_config=None, run_config=None,
                     process.wait(timeout=5)
                 process.stdin.close()
                 process.stdout.close()
-    best = runtime.best()
     if thread_id is None:
         thread_id = next((event['thread_id'] for event in runtime.events
                           if event['type'] == f'{config.agent}_session_started'), None)
+    return sandbox, config, limits, reason, error, thread_id
+
+
+def _finish(sandbox, result, event):
+    sandbox.runtime.append(event, result)
+    (sandbox.directory / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
+    sandbox.save_state()
+    return result
+
+
+def run(task, destination, *, config=None, sandbox_config=None, run_config=None, cancel_event=None):
+    """Run one session and retain the sandbox directory in its finished state.
+
+    Task defaults override the fallback of ten minutes and twenty evaluations.
+    Explicit run settings override task defaults. Null token/evaluation budgets
+    mean no limit. Token limits act on reported
+    cumulative usage, so an in-flight model request can exceed the limit.
+    Run this on the Docker execution host, never through a remote Docker socket.
+    """
+    if isinstance(task, BuildTask):
+        raise TypeError("Use build() for a BuildTask")
+    sandbox, config, limits, reason, error, thread_id = _run_agent(
+        task, destination, config, sandbox_config, run_config, cancel_event)
+    runtime = sandbox.runtime
+    best = runtime.best()
     solution = None
     mode = limits.get('selection', 'best-fitness')
     selected = runtime.selected if mode == 'model' else best
@@ -286,7 +321,4 @@ def run(task, destination, *, config=None, sandbox_config=None, run_config=None,
               'stop_reason': reason, 'thread_id': thread_id, 'best': best,
               'sandbox': str(sandbox.directory),
               'solution': solution, 'lifetime': runtime.lifetime(), 'error': error}
-    runtime.append('research_finished', result)
-    (sandbox.directory / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
-    sandbox.save_state()
-    return result
+    return _finish(sandbox, result, 'research_finished')

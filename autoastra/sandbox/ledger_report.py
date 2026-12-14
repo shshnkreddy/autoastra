@@ -26,7 +26,7 @@ def render_ledger(events):
     """Summarize official outcomes and preserve every recorded research note."""
     start = next((event for event in events if event['type'] == 'run_started'), {})
     end = next((event for event in reversed(events)
-                if event['type'] in ('research_finished', 'run_closed')), {})
+                if event['type'] in ('research_finished', 'build_finished', 'run_closed')), {})
     session = next((event for event in events if event['type'] in ('codex_session_started', 'claude_session_started', 'opencode_session_started')), {})
     spec = start.get('task_spec', {})
     attempts = [event for event in events if event['type'] == 'registered']
@@ -61,6 +61,15 @@ def render_ledger(events):
         tokens = lifetime.get('tokens_used')
         lines += [f'- **Reported tokens:** {tokens:,} (including cached input).' if tokens is not None
                   else '- **Reported tokens:** Not available.']
+    if spec.get('mode') == 'build':
+        lines += ['', '## Implementation', '', 'Evaluation is external to this build.']
+        if end.get('solution'):
+            lines += ['', f"- **File:** {_text(end['filename'])}",
+                      '- [Review changes](../../changes.diff)']
+        if end.get('error'):
+            lines += ['', '**Build error:** ' + _text(end['error'])]
+        return '\n'.join(lines) + '\n'
+
     best = end.get('best')
     if best:
         lines += [f'- **Best development fitness:** {best["fitness"]} '
